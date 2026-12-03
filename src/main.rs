@@ -1,8 +1,10 @@
 use async_openai::{Client, config::OpenAIConfig};
 use clap::Parser;
 use dotenv;
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{env, process};
+use std::fmt::Display;
+use std::{env, fs, process};
 
 #[derive(Parser)]
 #[command(author, version, about)]
@@ -10,8 +12,18 @@ struct Args {
     #[arg(short = 'p', long)]
     prompt: String,
 }
+#[derive(Deserialize)]
+struct Skill {
+    name: String,
+    description: String,
+}
+impl Display for Skill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "-{}: {}", self.name, self.description)
+    }
+}
 
-fn execute_tool(name: &str, arguments: &str) -> String {
+fn execute_tool(name: &str, arguments: &str, skills:&[Skill]) -> String {
     let args: Value = match serde_json::from_str(arguments) {
         Ok(v) => v,
         Err(e) => return format!("Error: invalid tool arguments: {e}"),
@@ -19,13 +31,14 @@ fn execute_tool(name: &str, arguments: &str) -> String {
 
     match name {
         "Read" => match args["file_path"].as_str() {
-            Some(path) => std::fs::read_to_string(path)
-                .unwrap_or_else(|e| format!("Error reading {path}: {e}")),
+            Some(path) => {
+                fs::read_to_string(path).unwrap_or_else(|e| format!("Error reading {path}: {e}"))
+            }
             None => "Error: missing file_path".to_string(),
         },
 
         "Write" => match (args["file_path"].as_str(), args["content"].as_str()) {
-            (Some(path), Some(content)) => match std::fs::write(path, content) {
+            (Some(path), Some(content)) => match fs::write(path, content) {
                 Ok(_) => "File written successfully".to_string(),
                 Err(e) => format!("Error writing {path}: {e}"),
             },
@@ -41,6 +54,16 @@ fn execute_tool(name: &str, arguments: &str) -> String {
                 .unwrap_or_else(|e| format!("Error: {e}")),
             None => "Error: missing command".to_string(),
         },
+
+        "Skill" => {
+            let skill_name = args["name"].as_str().unwrap_or_default();
+            if skills.iter().any(|s| s.name == skill_name) {
+                fs::read_to_string(format!(".llm/skills/{skill_name}/SKILL.md"))
+                    .unwrap_or_else(|e| format!("Error reading skill {skill_name}: {e}"))
+            } else {
+                format!("Unknown skill: {skill_name}")
+            }
+        }
 
         _ => format!("Error: unknown tool {name}"),
     }
@@ -66,64 +89,100 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::with_config(config);
 
     let tools = json!([
-        {
-            "type": "function",
-            "function": {
-                "name": "Read",
-                "description": "Read and return the contents of a file",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "file_path": {
-                            "type": "string",
-                            "description": "The path to the file to read"
-                        }
-                    },
-                    "required": ["file_path"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "Write",
-                "description": "Write content to a file",
-                "parameters": {
-                    "type": "object",
-                    "required": ["file_path", "content"],
-                    "properties": {
-                        "file_path": {
-                            "type": "string",
-                            "description": "The path of the file to write to"
+            {
+                "type": "function",
+                "function": {
+                    "name": "Read",
+                    "description": "Read and return the contents of a file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "file_path": {
+                                "type": "string",
+                                "description": "The path to the file to read"
+                            }
                         },
-                        "content": {
-                            "type": "string",
-                            "description": "The content to write to the file"
+                        "required": ["file_path"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "Write",
+                    "description": "Write content to a file",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["file_path", "content"],
+                        "properties": {
+                            "file_path": {
+                                "type": "string",
+                                "description": "The path of the file to write to"
+                            },
+                            "content": {
+                                "type": "string",
+                                "description": "The content to write to the file"
+                            }
                         }
                     }
                 }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "Bash",
-                "description": "Execute a shell command",
-                "parameters": {
-                    "type": "object",
-                    "required": ["command"],
-                    "properties": {
-                        "command": {
-                            "type": "string",
-                            "description": "The command to execute"
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "Bash",
+                    "description": "Execute a shell command",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["command"],
+                        "properties": {
+                            "command": {
+                                "type": "string",
+                                "description": "The command to execute"
+                            }
                         }
                     }
                 }
+            },
+            {
+        "type": "function",
+        "function": {
+            "name": "Skill",
+            "description": "Load the full instructions for a skill before using it",
+            "parameters": {
+                "type": "object",
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"]
             }
         }
-    ]);
+    }
+        ]);
 
-    let mut messages: Vec<Value> = vec![json!({ "role": "user", "content": args.prompt })];
+    let mut skills = vec![];
+    if let Ok(skills_dir) = fs::read_dir(".llm/skills") {
+        skills_dir
+            .filter_map(|entry| entry.ok().filter(|e| e.path().is_dir()).map(|e| e.path()))
+            .filter(|path| path.join("SKILL.md").is_file())
+            .for_each(|path| {
+                let name = path.file_name().unwrap().to_string_lossy().to_string();
+                if let Ok((skill, _)) = markdown_frontmatter::parse::<Skill>(
+                    &fs::read_to_string(path.join("SKILL.md")).unwrap(),
+                ) {
+                    if name == skill.name {
+                        skills.push(skill);
+                    }
+                }
+            });
+    }
+
+    let mut messages = vec![
+        json!({"role": "system", "content": format!(
+            "You have access to the following skills. When one is relevant to a task, load it with the Skill tool and follow its instructions.\n\n{}",
+            skills.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("\n")
+        )}),
+        json!({"role": "user", "content": args.prompt}
+        ),
+    ];
 
     loop {
         let response: Value = client
@@ -148,7 +207,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let name = tool_call["function"]["name"].as_str().unwrap_or_default();
                     let arguments = tool_call["function"]["arguments"].as_str().unwrap_or("{}");
 
-                    let result = execute_tool(name, arguments);
+                    let result = execute_tool(name, arguments, &skills);
 
                     messages.push(json!({
                         "role": "tool",
