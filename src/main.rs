@@ -32,6 +32,16 @@ fn execute_tool(name: &str, arguments: &str) -> String {
             _ => "Error: missing file_path or content".to_string(),
         },
 
+        "Bash" => match args["command"].as_str() {
+            Some(command) => std::process::Command::new("sh")
+                .arg("-c")
+                .arg(command)
+                .output()
+                .map(|o| String::from_utf8(o.stdout).unwrap_or_default())
+                .unwrap_or_else(|e| format!("Error: {e}")),
+            None => "Error: missing command".to_string(),
+        },
+
         _ => format!("Error: unknown tool {name}"),
     }
 }
@@ -55,48 +65,63 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let client = Client::with_config(config);
 
-    let tools = json!(
-    [
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": "Read",
-                            "description": "Read and return the contents of a file",
-                            "parameters": {
-                                "type": "object",
-                                "properties": {
-                                    "file_path": {
-                                        "type": "string",
-                                        "description": "The path to the file to read"
-                                    }
-                                },
-                                "required": ["file_path"]
-                            }
+    let tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "Read",
+                "description": "Read and return the contents of a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {
+                            "type": "string",
+                            "description": "The path to the file to read"
                         }
                     },
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": "Write",
-                            "description": "Write content to a file",
-                            "parameters": {
-                            "type": "object",
-                            "required": ["file_path", "content"],
-                            "properties": {
-                                "file_path": {
-                                "type": "string",
-                                "description": "The path of the file to write to"
-                                },
-                                "content": {
-                                "type": "string",
-                                "description": "The content to write to the file"
-                                }
-                            }
+                    "required": ["file_path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Write",
+                "description": "Write content to a file",
+                "parameters": {
+                    "type": "object",
+                    "required": ["file_path", "content"],
+                    "properties": {
+                        "file_path": {
+                            "type": "string",
+                            "description": "The path of the file to write to"
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "The content to write to the file"
                         }
                     }
                 }
-             ]
-        );
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Bash",
+                "description": "Execute a shell command",
+                "parameters": {
+                    "type": "object",
+                    "required": ["command"],
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "description": "The command to execute"
+                        }
+                    }
+                }
+            }
+        }
+    ]);
 
     let mut messages: Vec<Value> = vec![json!({ "role": "user", "content": args.prompt })];
 
