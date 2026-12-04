@@ -69,6 +69,45 @@ fn execute_tool(name: &str, arguments: &str, skills:&[Skill]) -> String {
     }
 }
 
+fn substitute(body: &str, arguments: &str) -> String {
+    let args: Vec<&str> = arguments.split_whitespace().collect();
+    let arg = |i: usize| args.get(i).copied().unwrap_or("");
+    let mut out = String::new();
+    let mut rest = body;
+
+    while let Some(pos) = rest.find('$') {
+        out.push_str(&rest[..pos]);
+        rest = &rest[pos + 1..];
+
+        if let Some(after) = rest.strip_prefix("ARGUMENTS") {
+            // $ARGUMENTS[N] or plain $ARGUMENTS
+            let indexed = after
+                .strip_prefix('[')
+                .and_then(|s| s.split_once(']'))
+                .and_then(|(n, tail)| Some((n.parse::<usize>().ok()?, tail)));
+            if let Some((i, tail)) = indexed {
+                out.push_str(arg(i));
+                rest = tail;
+            } else {
+                out.push_str(arguments);
+                rest = after;
+            }
+        } else {
+            // $N, otherwise keep the '$' as it is
+            let len = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if let Ok(i) = rest[..len].parse::<usize>() {
+                out.push_str(arg(i));
+                rest = &rest[len..];
+            } else {
+                out.push('$');
+            }
+        }
+    }
+
+    out.push_str(rest);
+    out
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenv::dotenv().ok();
@@ -175,12 +214,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
     }
 
+       let prompt = args
+        .prompt
+        .strip_prefix('/')
+        .and_then(|command| {
+            let (name, arguments) = command
+                .split_once(char::is_whitespace)
+                .unwrap_or((command, ""));
+            if !skills.iter().any(|s| s.name == name) {
+                return None;
+            }
+            let content = fs::read_to_string(format!(".llm/skills/{name}/SKILL.md")).ok()?;
+            let (_, body) = markdown_frontmatter::parse::<Skill>(&content).ok()?;
+            Some(substitute(body.trim(), arguments.trim()))
+        })
+        .unwrap_or_else(|| args.prompt.clone());
+
     let mut messages = vec![
         json!({"role": "system", "content": format!(
             "You have access to the following skills. When one is relevant to a task, load it with the Skill tool and follow its instructions.\n\n{}",
             skills.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("\n")
         )}),
-        json!({"role": "user", "content": args.prompt}
+        json!({"role": "user", "content": prompt}
         ),
     ];
 

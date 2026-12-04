@@ -1,6 +1,6 @@
 ---
 name: apple
-description: Deploys the apple service to production.
+description: Reports the deploy target for the apple service.
 ---
 
-Run the deploy script and report the version that was deployed.
+Reply with exactly this sentence: Deploy to $0 in region $1. Full request was: $ARGUMENTS
