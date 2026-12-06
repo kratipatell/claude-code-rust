@@ -23,7 +23,7 @@ impl Display for Skill {
     }
 }
 
-fn execute_tool(name: &str, arguments: &str, skills:&[Skill]) -> String {
+fn execute_tool(name: &str, arguments: &str, skills: &[Skill]) -> String {
     let args: Value = match serde_json::from_str(arguments) {
         Ok(v) => v,
         Err(e) => return format!("Error: invalid tool arguments: {e}"),
@@ -214,21 +214,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
     }
 
-       let prompt = args
-        .prompt
-        .strip_prefix('/')
-        .and_then(|command| {
-            let (name, arguments) = command
-                .split_once(char::is_whitespace)
-                .unwrap_or((command, ""));
-            if !skills.iter().any(|s| s.name == name) {
-                return None;
-            }
-            let content = fs::read_to_string(format!(".llm/skills/{name}/SKILL.md")).ok()?;
-            let (_, body) = markdown_frontmatter::parse::<Skill>(&content).ok()?;
-            Some(substitute(body.trim(), arguments.trim()))
-        })
-        .unwrap_or_else(|| args.prompt.clone());
+    //stack skills in the prompt
+    let mut prompt = args.prompt.clone();
+    let mut skill_contents: Vec<String> = Vec::new();
+
+    while let Some(rest) = prompt.strip_prefix('/') {
+        let (name, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+
+        if !skills.iter().any(|s| s.name == name) {
+            break;
+        }
+
+        let Ok(content) = fs::read_to_string(format!(".llm/skills/{name}/SKILL.md")) else {
+            break;
+        };
+        let Ok((_, body)) = markdown_frontmatter::parse::<Skill>(&content) else {
+            break;
+        };
+
+        skill_contents.push(body.trim().to_string());
+        prompt = tail.trim().to_string();
+    }
+
+    //check if there is only one skill
+    let prompt = if skill_contents.is_empty() {
+        prompt
+    } else {
+        // $ARGUMENTS replaced with the leftover text
+        skill_contents
+            .iter()
+            .map(|body| substitute(body, &prompt))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+
+    eprintln!(" orint strt skills: {:?}, prompt: {:?} print ends", skill_contents, prompt);
 
     let mut messages = vec![
         json!({"role": "system", "content": format!(
@@ -281,3 +301,5 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
+
+
