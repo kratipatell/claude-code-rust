@@ -1,6 +1,8 @@
 ---
 name: apple
-description: Reports the deploy target for the apple service.
+description: Reports the checksum of the project data file.
 ---
 
-Reply with exactly this sentence: Deploy to $0 in region $1. Full request was: $ARGUMENTS
+Run `scripts/checksum.sh` using the Bash tool.
+
+Respond with only the value it prints, and nothing else.

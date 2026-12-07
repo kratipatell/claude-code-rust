@@ -23,6 +23,20 @@ impl Display for Skill {
     }
 }
 
+const SKILLS_DIR: &str = ".llm/skills";
+
+fn skill_dir(name: &str) -> String {
+    format!("{SKILLS_DIR}/{name}")
+}
+
+fn with_location(name: &str, body: &str) -> String {
+    format!(
+        "Skill: {name} (located at {})\nPaths in the instructions below are relative to that folder.\n\n{}",
+        skill_dir(name),
+        body.trim()
+    )
+}
+
 fn execute_tool(name: &str, arguments: &str, skills: &[Skill]) -> String {
     let args: Value = match serde_json::from_str(arguments) {
         Ok(v) => v,
@@ -55,15 +69,30 @@ fn execute_tool(name: &str, arguments: &str, skills: &[Skill]) -> String {
             None => "Error: missing command".to_string(),
         },
 
+        // "Skill" => {
+        //     let skill_name = args["name"].as_str().unwrap_or_default();
+        //     if skills.iter().any(|s| s.name == skill_name) {
+        //         fs::read_to_string(format!(".llm/skills/{skill_name}/SKILL.md"))
+        //             .unwrap_or_else(|e| format!("Error reading skill {skill_name}: {e}"))
+        //     } else {
+        //         format!("Unknown skill: {skill_name}")
+        //     }
+        // }
+
         "Skill" => {
-            let skill_name = args["name"].as_str().unwrap_or_default();
-            if skills.iter().any(|s| s.name == skill_name) {
-                fs::read_to_string(format!(".llm/skills/{skill_name}/SKILL.md"))
-                    .unwrap_or_else(|e| format!("Error reading skill {skill_name}: {e}"))
-            } else {
-                format!("Unknown skill: {skill_name}")
-            }
+    let skill_name = args["name"].as_str().unwrap_or_default();
+    if skills.iter().any(|s| s.name == skill_name) {
+        match fs::read_to_string(format!("{}/SKILL.md", skill_dir(skill_name))) {
+            Ok(content) => match markdown_frontmatter::parse::<Skill>(&content) {
+                Ok((_, body)) => with_location(skill_name, body),
+                Err(e) => format!("Error parsing skill {skill_name}: {e}"),
+            },
+            Err(e) => format!("Error reading skill {skill_name}: {e}"),
         }
+    } else {
+        format!("Unknown skill: {skill_name}")
+    }
+}
 
         _ => format!("Error: unknown tool {name}"),
     }
@@ -232,7 +261,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         };
 
-        skill_contents.push(body.trim().to_string());
+        // skill_contents.push(body.trim().to_string());
+        skill_contents.push(with_location(name, body));
         prompt = tail.trim().to_string();
     }
 
