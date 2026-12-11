@@ -4,6 +4,8 @@ use dotenv;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt::Display;
+use std::future::Future;
+use std::pin::Pin;
 use std::{env, fs, process};
 
 #[derive(Parser)]
@@ -12,11 +14,15 @@ struct Args {
     #[arg(short = 'p', long)]
     prompt: String,
 }
+
 #[derive(Deserialize)]
 struct Skill {
     name: String,
     description: String,
+    #[serde(default)]
+    context: Option<String>,
 }
+
 impl Display for Skill {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "- {}: {}", self.name, self.description)
@@ -24,6 +30,9 @@ impl Display for Skill {
 }
 
 const SKILLS_DIR: &str = ".llm/skills";
+
+type AgentFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<String, Box<dyn std::error::Error>>> + 'a>>;
 
 fn skill_dir(name: &str) -> String {
     format!("{SKILLS_DIR}/{name}")
@@ -37,7 +46,15 @@ fn with_location(name: &str, body: &str) -> String {
     )
 }
 
-fn execute_tool(name: &str, arguments: &str, skills: &[Skill]) -> String {
+async fn execute_tool(
+    client: &Client<OpenAIConfig>,
+    tools: &Value,
+    name: &str,
+    arguments: &str,
+    skills: &[Skill],
+) -> String {
+    eprintln!("[tool] {name} {arguments}");
+
     let args: Value = match serde_json::from_str(arguments) {
         Ok(v) => v,
         Err(e) => return format!("Error: invalid tool arguments: {e}"),
@@ -60,42 +77,108 @@ fn execute_tool(name: &str, arguments: &str, skills: &[Skill]) -> String {
         },
 
         "Bash" => match args["command"].as_str() {
-            Some(command) => std::process::Command::new("sh")
-                .arg("-c")
-                .arg(command)
-                .output()
-                .map(|o| String::from_utf8(o.stdout).unwrap_or_default())
-                .unwrap_or_else(|e| format!("Error: {e}")),
+            Some(command) => {
+                match std::process::Command::new("sh").arg("-c").arg(command).output() {
+                    Ok(o) => {
+                        let mut out = String::from_utf8_lossy(&o.stdout).to_string();
+                        let err = String::from_utf8_lossy(&o.stderr);
+                        if !err.is_empty() {
+                            out.push_str(&err);
+                        }
+                        out
+                    }
+                    Err(e) => format!("Error: {e}"),
+                }
+            }
             None => "Error: missing command".to_string(),
         },
 
-        // "Skill" => {
-        //     let skill_name = args["name"].as_str().unwrap_or_default();
-        //     if skills.iter().any(|s| s.name == skill_name) {
-        //         fs::read_to_string(format!(".llm/skills/{skill_name}/SKILL.md"))
-        //             .unwrap_or_else(|e| format!("Error reading skill {skill_name}: {e}"))
-        //     } else {
-        //         format!("Unknown skill: {skill_name}")
-        //     }
-        // }
         "Skill" => {
             let skill_name = args["name"].as_str().unwrap_or_default();
             let skill_args = args["args"].as_str().unwrap_or_default();
-            if skills.iter().any(|s| s.name == skill_name) {
-                match fs::read_to_string(format!("{}/SKILL.md", skill_dir(skill_name))) {
-                    Ok(content) => match markdown_frontmatter::parse::<Skill>(&content) {
-                        Ok((_, body)) => substitute(&with_location(skill_name, body), skill_args),
-                        Err(e) => format!("Error parsing skill {skill_name}: {e}"),
-                    },
-                    Err(e) => format!("Error reading skill {skill_name}: {e}"),
+
+            if !skills.iter().any(|s| s.name == skill_name) {
+                return format!("Unknown skill: {skill_name}");
+            }
+
+            let content = match fs::read_to_string(format!("{}/SKILL.md", skill_dir(skill_name))) {
+                Ok(c) => c,
+                Err(e) => return format!("Error reading skill {skill_name}: {e}"),
+            };
+
+            let (frontmatter, body) = match markdown_frontmatter::parse::<Skill>(&content) {
+                Ok(parsed) => parsed,
+                Err(e) => return format!("Error parsing skill {skill_name}: {e}"),
+            };
+
+            if frontmatter.context.as_deref() == Some("fork") {
+                // Subagent: brand-new conversation holding only the skill body.
+                // No system prompt, and the user's original question never reaches it.
+                let sub_messages = vec![json!({
+                    "role": "user",
+                    "content": substitute(body.trim(), skill_args)
+                })];
+
+                match run_agent(client, tools, skills, sub_messages).await {
+                    Ok(answer) => format!(
+                        "Skill {skill_name} ran in a separate context and returned: {answer}"
+                    ),
+                    Err(e) => format!("Error: subagent for {skill_name} failed: {e}"),
                 }
             } else {
-                format!("Unknown skill: {skill_name}")
+                substitute(&with_location(skill_name, body), skill_args)
             }
         }
 
         _ => format!("Error: unknown tool {name}"),
     }
+}
+
+/// The agent loop. Takes any list of messages, runs until the model stops
+/// calling tools, and returns the final text answer.
+/// Boxed because execute_tool (Skill arm) can call run_agent again.
+fn run_agent<'a>(
+    client: &'a Client<OpenAIConfig>,
+    tools: &'a Value,
+    skills: &'a [Skill],
+    mut messages: Vec<Value>,
+) -> AgentFuture<'a> {
+    Box::pin(async move {
+        loop {
+            let response: Value = client
+                .chat()
+                .create_byot(json!({
+                    "messages": messages,
+                    "model": "anthropic/claude-haiku-4.5",
+                    "max_tokens": 4000,
+                    "tools": tools
+                }))
+                .await?;
+
+            let message = response["choices"][0]["message"].clone();
+            messages.push(message.clone());
+
+            match message["tool_calls"].as_array() {
+                Some(tool_calls) if !tool_calls.is_empty() => {
+                    for tool_call in tool_calls {
+                        let id = tool_call["id"].as_str().unwrap_or_default();
+                        let name = tool_call["function"]["name"].as_str().unwrap_or_default();
+                        let arguments =
+                            tool_call["function"]["arguments"].as_str().unwrap_or("{}");
+
+                        let result = execute_tool(client, tools, name, arguments, skills).await;
+
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": id,
+                            "content": result
+                        }));
+                    }
+                }
+                _ => return Ok(message["content"].as_str().unwrap_or("").to_string()),
+            }
+        }
+    })
 }
 
 fn substitute(body: &str, arguments: &str) -> String {
@@ -157,82 +240,81 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::with_config(config);
 
     let tools = json!([
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "Read",
-                        "description": "Read and return the contents of a file",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "file_path": {
-                                    "type": "string",
-                                    "description": "The path to the file to read"
-                                }
-                            },
-                            "required": ["file_path"]
+        {
+            "type": "function",
+            "function": {
+                "name": "Read",
+                "description": "Read and return the contents of a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {
+                            "type": "string",
+                            "description": "The path to the file to read"
+                        }
+                    },
+                    "required": ["file_path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Write",
+                "description": "Write content to a file",
+                "parameters": {
+                    "type": "object",
+                    "required": ["file_path", "content"],
+                    "properties": {
+                        "file_path": {
+                            "type": "string",
+                            "description": "The path of the file to write to"
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "The content to write to the file"
                         }
                     }
-                },
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "Write",
-                        "description": "Write content to a file",
-                        "parameters": {
-                            "type": "object",
-                            "required": ["file_path", "content"],
-                            "properties": {
-                                "file_path": {
-                                    "type": "string",
-                                    "description": "The path of the file to write to"
-                                },
-                                "content": {
-                                    "type": "string",
-                                    "description": "The content to write to the file"
-                                }
-                            }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Bash",
+                "description": "Execute a shell command",
+                "parameters": {
+                    "type": "object",
+                    "required": ["command"],
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "description": "The command to execute"
                         }
                     }
-                },
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "Bash",
-                        "description": "Execute a shell command",
-                        "parameters": {
-                            "type": "object",
-                            "required": ["command"],
-                            "properties": {
-                                "command": {
-                                    "type": "string",
-                                    "description": "The command to execute"
-                                }
-                            }
-                        }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Skill",
+                "description": "Load a skill's instructions into the conversation",
+                "parameters": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": { "type": "string", "description": "The name of the skill to use" },
+                        "args": { "type": "string", "description": "Optional arguments for the skill" }
                     }
-                },
-           {
-        "type": "function",
-        "function": {
-            "name": "Skill",
-            "description": "Load a skill's instructions into the conversation",
-            "parameters": {
-                "type": "object",
-                "required": ["name"],
-                "properties": {
-                    "name": { "type": "string", "description": "The name of the skill to use" },
-                    "args": { "type": "string", "description": "Optional arguments for the skill" }
                 }
             }
         }
-    }
+    ]);
 
-
-            ]);
-
-    let mut skills = vec![];
-    if let Ok(skills_dir) = fs::read_dir(".llm/skills") {
+    // discover skills
+    let mut skills: Vec<Skill> = vec![];
+    if let Ok(skills_dir) = fs::read_dir(SKILLS_DIR) {
         skills_dir
             .filter_map(|entry| entry.ok().filter(|e| e.path().is_dir()).map(|e| e.path()))
             .filter(|path| path.join("SKILL.md").is_file())
@@ -248,7 +330,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
     }
 
-    //stack skills in the prompt
+    // stack skills in the prompt (/skill-name prefix)
     let mut prompt = args.prompt.clone();
     let mut skill_contents: Vec<String> = Vec::new();
 
@@ -259,19 +341,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
 
-        let Ok(content) = fs::read_to_string(format!(".llm/skills/{name}/SKILL.md")) else {
+        let Ok(content) = fs::read_to_string(format!("{}/SKILL.md", skill_dir(name))) else {
             break;
         };
         let Ok((_, body)) = markdown_frontmatter::parse::<Skill>(&content) else {
             break;
         };
 
-        // skill_contents.push(body.trim().to_string());
         skill_contents.push(with_location(name, body));
         prompt = tail.trim().to_string();
     }
 
-    //check if there is only one skill
     let prompt = if skill_contents.is_empty() {
         prompt
     } else {
@@ -283,59 +363,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .join("\n\n")
     };
 
-    eprintln!(
-        " orint strt skills: {:?}, prompt: {:?} print ends",
-        skill_contents, prompt
-    );
-
-    let mut messages = vec![
+    let messages = vec![
         json!({"role": "system", "content": format!(
             "You have access to the following skills:\n\n{}\n\nIf a skill matches the user's request, call the Skill tool with its name and follow the instructions it returns.",
             skills.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("\n")
         )}),
-        json!({"role": "user", "content": prompt}
-        ),
+        json!({"role": "user", "content": prompt}),
     ];
 
-    loop {
-        let response: Value = client
-            .chat()
-            .create_byot(json!({
-                "messages": messages,
-                "model": "anthropic/claude-haiku-4.5",
-                "max_tokens": 4000,
-                "tools": tools
-            }))
-            .await?;
-
-        // append response message to messages
-        let message = response["choices"][0]["message"].clone();
-        messages.push(message.clone());
-
-        match message["tool_calls"].as_array() {
-            Some(tool_calls) if !tool_calls.is_empty() => {
-                // for each tool_call: execute and append the result
-                for tool_call in tool_calls {
-                    let id = tool_call["id"].as_str().unwrap_or_default();
-                    let name = tool_call["function"]["name"].as_str().unwrap_or_default();
-                    let arguments = tool_call["function"]["arguments"].as_str().unwrap_or("{}");
-
-                    let result = execute_tool(name, arguments, &skills);
-
-                    messages.push(json!({
-                        "role": "tool",
-                        "tool_call_id": id,
-                        "content": result
-                    }));
-                }
-            }
-            _ => {
-                // no tool_calls: print content and exit
-                println!("{}", message["content"].as_str().unwrap_or(""));
-                break;
-            }
-        }
-    }
+    let answer = run_agent(&client, &tools, &skills, messages).await?;
+    println!("{answer}");
 
     Ok(())
 }
