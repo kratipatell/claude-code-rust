@@ -7,6 +7,8 @@ use std::fmt::Display;
 use std::future::Future;
 use std::pin::Pin;
 use std::{env, fs, process};
+mod lsp_client;
+use lsp_client::LspClient;
 
 #[derive(Parser)]
 #[command(author, version, about)]
@@ -78,7 +80,11 @@ async fn execute_tool(
 
         "Bash" => match args["command"].as_str() {
             Some(command) => {
-                match std::process::Command::new("sh").arg("-c").arg(command).output() {
+                match std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(command)
+                    .output()
+                {
                     Ok(o) => {
                         let mut out = String::from_utf8_lossy(&o.stdout).to_string();
                         let err = String::from_utf8_lossy(&o.stderr);
@@ -130,6 +136,8 @@ async fn execute_tool(
             }
         }
 
+        "LSP" => "LSP is not implemented yet".to_string(),
+
         _ => format!("Error: unknown tool {name}"),
     }
 }
@@ -163,8 +171,7 @@ fn run_agent<'a>(
                     for tool_call in tool_calls {
                         let id = tool_call["id"].as_str().unwrap_or_default();
                         let name = tool_call["function"]["name"].as_str().unwrap_or_default();
-                        let arguments =
-                            tool_call["function"]["arguments"].as_str().unwrap_or("{}");
+                        let arguments = tool_call["function"]["arguments"].as_str().unwrap_or("{}");
 
                         let result = execute_tool(client, tools, name, arguments, skills).await;
 
@@ -239,7 +246,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let client = Client::with_config(config);
 
-    let tools = json!([
+    let mut tools = json!([
         {
             "type": "function",
             "function": {
@@ -309,8 +316,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-        }
+        },
+
     ]);
+
+    // `lsp` stays in main's scope, so it lives for the whole run.
+    let lsp = LspClient::from_environment()?;
+
+    if lsp.is_some() {
+        eprintln!("LSP client connected");
+        if let Some(list) = tools.as_array_mut() {
+            list.push(json!({
+            "type": "function",
+            "function": {
+                "name": "LSP",
+                "description": "Returns the file, line, and character where a symbol is defined. Line and character are 1-based.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "operation": { "type": "string", "enum": ["goToDefinition"] },
+                        "filePath": {
+                            "type": "string",
+                            "description": "Absolute path, or a path relative to the agent's current working directory."
+                        },
+                        "line": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "1-based line number of the symbol."
+                        },
+                        "character": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "1-based character offset in UTF-16 code units."
+                        }
+                    },
+                    "required": ["operation", "filePath", "line", "character"]
+                }
+            }
+        }));
+        }
+    }
 
     // discover skills
     let mut skills: Vec<Skill> = vec![];
